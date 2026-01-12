@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <vector>
 #include <filesystem>
+#include <unordered_map>
 
 namespace CSV{
 
@@ -17,6 +18,7 @@ inline constexpr size_t MAX_FILE_PATH_LENGTH = 1 << 10;
 
 class BaseError : public std::exception {
 public:
+    BaseError() = delete;
     BaseError(const char* error) : 
     m_ErrorMessage(error) {}
     
@@ -69,6 +71,27 @@ class UnclosedQuoteError : public BaseError{
 public:
     UnclosedQuoteError(size_t line) :
     BaseError("Unclosed quote in line " + std::to_string(line))
+    { }
+};
+
+class ColumnIndexOutOfRangeError : public BaseError{
+public:
+    ColumnIndexOutOfRangeError() :
+    BaseError("Column index is out of range")
+    { }
+};
+
+class RowIndexOutOfRangeError : public BaseError {
+public:
+    RowIndexOutOfRangeError() :
+    BaseError("Row index is out of range")
+    { }
+};
+
+class ColumnNotFoundError : public BaseError {
+public:
+    ColumnNotFoundError(const std::string& columnName) :
+    BaseError("Column '" + columnName + "' not found")
     { }
 };
 
@@ -348,18 +371,70 @@ private:
 inline constexpr char CSV_DEFAULT_DELIMITER = ';';
 inline constexpr char CSV_DEFAULT_QUOTE = '"';
 
+template<typename T>
+struct Converter;
+
+template<>
+struct Converter<int> {
+    static int from(const std::string& s) noexcept {
+        return std::stoi(s);
+    }
+};
+
+template<>
+struct Converter<float> {
+    static float from(const std::string& s) noexcept {
+        return std::stof(s);
+    }
+};
+
+template<>
+struct Converter<std::string> {
+    static std::string from(const std::string& s) noexcept{
+        return s;
+    }
+};
+
 class CSVRow{
 public:
     CSVRow() = default;
-    CSVRow(const std::string& line, size_t lineNumber, char delimiter) :
-    m_LineNumber(lineNumber)
+    CSVRow(const std::string& line, const std::unordered_map<std::string, size_t>& columnMapping, size_t lineNumber, char delimiter) :
+    m_LineNumber(lineNumber), m_ColumnMapping(columnMapping)
     {
         parseLine(line, delimiter);
     }
 
-    const std::string operator[](size_t col) const noexcept{
+    size_t size() const noexcept {
+        return m_Fields.size();
+    }
+
+    const std::string& operator[](size_t col) const noexcept{
         return m_Fields[col];
     }
+
+    template<typename T>
+    T convert(const std::string& s) const {
+        return Converter<T>::from(s);
+    }
+
+    template<typename T>
+    T get(size_t index) const {
+        if(index >= m_Fields.size()){
+            throw error::ColumnIndexOutOfRangeError();
+        }
+        return convert<T>(m_Fields[index]);
+    }
+
+    template<typename T>
+    T get(const std::string& columnName) const {
+        auto it = m_ColumnMapping.find(columnName);
+        if(it == m_ColumnMapping.end()){
+            throw error::ColumnNotFoundError(columnName);
+        }
+        size_t index = it->second;
+        return convert<T>(m_Fields[index]);
+    }
+
 private:
     void parseLine(const std::string& line, char delimiter) {
         std::string field;
@@ -393,6 +468,7 @@ private:
     }
 
     std::vector<std::string> m_Fields;
+    std::unordered_map<std::string, size_t> m_ColumnMapping;
     size_t m_LineNumber;
 };
 
@@ -406,11 +482,14 @@ public:
             throw error::NotCSVFileError();
         }
 
-        parseFile();
+        parseHeader();
+        parseData();
     }
 
-    const CSVRow& getRow(size_t index) const {
-        //TODO: row out-of-range error
+    const CSVRow& getRow(size_t index) const{
+        if(index >= m_Rows.size()){
+            throw error::RowIndexOutOfRangeError();
+        }
         return m_Rows[index];
     }
 
@@ -419,18 +498,30 @@ private:
         return std::filesystem::path(filePath).extension() == ".csv";
     }
 
-    void parseFile() noexcept {
+    void parseHeader() noexcept {
         std::string line;
-        bool firstLine = true;
+        m_FileReader.readLine(line);
+
+        CSVRow header = CSVRow(line, m_ColumnMapping, m_FileReader.getCurrentLineNumber(), m_Delimiter);
+        m_NumberOfColumns = header.size();
+
+        for(size_t i = 0; i < m_NumberOfColumns; i++){
+            m_ColumnMapping.emplace(header[i], i);
+        }
+    }
+
+    void parseData() noexcept {
+        std::string line;
 
         while(m_FileReader.readLine(line)){
-            m_Rows.push_back(CSVRow(line, m_FileReader.getCurrentLineNumber(), m_Delimiter));
+            m_Rows.push_back(CSVRow(line, m_ColumnMapping, m_FileReader.getCurrentLineNumber(), m_Delimiter));
         }
     }
 
     FileReader m_FileReader;
     char m_Delimiter;
-    std::vector<std::string> m_ColumnMapping;
+    std::unordered_map<std::string, size_t> m_ColumnMapping;
     std::vector<CSVRow> m_Rows;
+    uint32_t m_NumberOfColumns;
 };
 }//End CSV
