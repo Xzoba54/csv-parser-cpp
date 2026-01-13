@@ -4,7 +4,7 @@
 int main(){
     CSV::CSVReader csv("data.csv");
 
-    CSV::CSVRow row = csv.getRow(1);
+    CSV::CSVRow row = csv.getRow(0);
     std::cout << "id: " << row.get<int>("id") << "\n";
     std::cout << "name: " << row.get<std::string>("name") << "\n";
     std::cout << "age: " << row.get<float>("age") << "\n";

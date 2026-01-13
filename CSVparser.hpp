@@ -8,6 +8,11 @@
 #include <vector>
 #include <filesystem>
 #include <unordered_map>
+#include <string_view>
+#include <optional>
+#include <algorithm>
+
+#define CSV_CPP20_OR_LATER (__cplusplus >= 202002L)
 
 namespace CSV{
 
@@ -92,6 +97,34 @@ class ColumnNotFoundError : public BaseError {
 public:
     ColumnNotFoundError(const std::string& columnName) :
     BaseError("Column '" + columnName + "' not found")
+    { }
+};
+
+class DuplicateColumnNameError : public BaseError {
+public:
+    DuplicateColumnNameError(const std::string& columnName) :
+    BaseError(columnName)
+    { }
+};
+
+class EmptyColumnNameError : public BaseError {
+public:
+    EmptyColumnNameError() :
+    BaseError("Column name is empty")
+    { }
+};
+
+class MissingHeaderError : public BaseError {
+public:
+    MissingHeaderError() :
+    BaseError("No header")
+    { }
+};
+
+class EmptyHeaderError : public BaseError {
+public:
+    EmptyHeaderError() :
+    BaseError("Empty header")
     { }
 };
 
@@ -371,6 +404,18 @@ private:
 inline constexpr char CSV_DEFAULT_DELIMITER = ';';
 inline constexpr char CSV_DEFAULT_QUOTE = '"';
 
+inline constexpr std::string_view CSV_COMMENT_MARKERS[] = {"#", "//"};
+
+struct CSVParserConfig {
+    char delimiter = ',';
+    char quoteChar = '"';
+    bool hasHeader = true;
+
+    static CSVParserConfig standard() noexcept {
+        return CSVParserConfig{};
+    }
+};
+
 template<typename T>
 struct Converter;
 
@@ -395,20 +440,220 @@ struct Converter<std::string> {
     }
 };
 
+class CSVHeader{
+public:
+    /**
+     * @brief Constructs a CSVHeader from a vector of given column names.
+     * @param columnNames Vector of columns names in the order they appear in the CSV.
+     *        Each column name should be unique.
+     * @throws error::DuplicateColumnNameError If vector columnNames contains duplicates.
+     * @throws error::EmptyColumnNameError If any of the column name if empty.
+     */
+    explicit CSVHeader(const std::vector<std::string>& columnNames) {
+        buildMapping(columnNames);
+    }
+    ~CSVHeader() = default;
+
+    //Move semantics
+    CSVHeader(const CSVHeader& other) = default;
+    CSVHeader(CSVHeader&& other) noexcept = default;
+    CSVHeader& operator=(const CSVHeader& other) = default;
+    CSVHeader& operator=(CSVHeader&& other) noexcept = default;
+
+    /**
+     * @brief Returns the number of columns.
+     * @return Number of columns.
+     */
+    [[nodiscard]] size_t columnCount() const noexcept {
+        return m_ColumnMapping.size();
+    }
+
+    /**
+     * @brief Check if a column with the given name exists.
+     * @param columnName Name of the column to search for.
+     * @return True if the column with given name exists.
+     */
+    [[nodiscard]] bool hasColumn(const std::string& columnName) const noexcept {
+        #if CSV_CPP20_OR_LATER
+            return m_ColumnMapping.contains(columnName);
+        #else
+            return m_ColumnMapping.find(columnName) != m_ColumnMapping.end();
+        #endif
+    }
+
+    /**
+     * @brief Returns the column name at the given index.
+     * @param index Zero-based index of the column.
+     * @return Const reference to the column name at the specified index.
+     * @throws error::ColumnIndexOutOfRangeError 
+     *         If index >= number of columns
+     */
+    [[nodiscard]] const std::string& getColumnName(size_t index) const {
+        if(index >= m_ColumnNames.size()){
+            throw error::ColumnIndexOutOfRangeError();
+        }
+        return m_ColumnNames[index];
+    }
+
+    /**
+     * @brief Returns the index of the column with the given name.
+     * @param columnName Name of the column to search for.
+     * @return Zero-based index of the column.
+     * @throws error::ColumnNotFoundError 
+     *         If no column with the given name exists.
+     */
+    [[nodiscard]] size_t getColumnIndex(const std::string& columnName) const {
+        #if CSV_CPP20_OR_LATER
+            if(m_ColumnMapping.contains(columnName)){
+                return m_ColumnMapping.at(columnName);
+            }else {
+                throw error::ColumnNotFoundError(columnName);
+            }
+        #else
+            auto it = m_ColumnMapping.find(columnName);
+            if(it != m_ColumnMapping.end()){
+                return it->second;
+            }else {
+                throw error::ColumnNotFoundError(columnName);
+            }
+        #endif 
+    }
+
+    /**
+     * @brief Returns the column name at the given index.
+     * @param index Zero-based index of the column.
+     * @return Const reference to the column name at the specified index.
+     */
+    [[nodiscard]] const std::string& operator[](size_t index) const {
+        return getColumnName(index);
+    }
+
+private:
+    /**
+     * @brief Check if the given column name is empty.
+     * @param columnName Name of the column to check.
+     * @return True if the column name is an empty string.
+     */
+    bool isEmpty(const std::string& columnName) const noexcept {
+        return columnName == "";
+    }
+
+    /**
+     * @brief Builds the mapping for column names to their indices.
+     * @param columnNames Vector of column names to map. Names must be non-empty and unique
+     * @throws error::EmptyColumnNameError If any of the column name is empty.
+     * @throws error::DuplicateColumnNameError If a column name appears more than once.
+     */
+    void buildMapping(const std::vector<std::string>& columnNames) {
+        m_ColumnMapping.clear();
+
+        for(size_t i = 0; i < columnNames.size(); i++){
+            if(isEmpty(columnNames[i])){
+                throw error::EmptyColumnNameError();
+            }
+
+            auto [it, inserted] = m_ColumnMapping.emplace(columnNames[i], i);
+            if(!inserted){
+                throw error::DuplicateColumnNameError(it->first);
+            }
+        }
+    }
+
+    std::vector<std::string> m_ColumnNames;
+    std::unordered_map<std::string, size_t> m_ColumnMapping;
+};
+
+class CSVLineParser {
+public:
+    CSVLineParser(const CSVParserConfig& config = CSVParserConfig::standard()) :
+    m_Config(config)
+    { }
+
+    [[nodiscard]] std::optional<std::vector<std::string>> parse(const std::string& line, size_t lineNumber) const noexcept {
+        if(isEmptyLine(line)){
+            return std::nullopt;
+        }
+
+        if(isComment(line)){
+            return std::nullopt;
+        }
+
+        std::vector<std::string> fields = parseData(line, lineNumber);
+        return fields;
+    }
+private:
+    std::vector<std::string> parseData(const std::string& line, size_t lineNumber) const {
+        std::vector<std::string> fields;
+        std::string field;
+        bool inQuote = false;
+
+        for(size_t i = 0; i < line.length(); ++i){
+            char c = line[i];
+
+            if(c == m_Config.quoteChar){
+                if(inQuote && i + 1 < line.length() && line[i + 1] == m_Config.quoteChar) {
+                    field += CSV_DEFAULT_QUOTE;
+                    ++i;
+                }else{
+                    inQuote = !inQuote;
+                }
+            }
+            else if(c == m_Config.delimiter && !inQuote){
+                fields.push_back(std::move(field));
+                field.clear();
+            }
+            else{
+                field += c;
+            }
+        }
+
+        fields.push_back(std::move(field));
+
+        if(inQuote){
+            throw error::UnclosedQuoteError(lineNumber);
+        }
+
+        return fields;
+    }
+
+    bool isEmptyLine(const std::string& line) const noexcept {
+        return line.empty() ||
+               std::all_of(line.begin(), line.end(), [](unsigned char c){
+                   return std::isspace(c);
+               });
+    }
+
+    bool isComment(const std::string_view& line) const noexcept {
+        for(std::string_view marker : CSV_COMMENT_MARKERS){
+            #if CSV_CPP20_OR_LATER
+                if(line.starts_with(marker)){
+                    return true;
+                }
+            #else
+                if(line.size() >= marker.size() &&
+                   line.substr(0, marker.size()) == marker) {
+                    return true;
+                }
+            #endif
+        }
+        return false;
+    }
+
+    CSVParserConfig m_Config;
+};
+
 class CSVRow{
 public:
     CSVRow() = default;
-    CSVRow(const std::string& line, const std::unordered_map<std::string, size_t>& columnMapping, size_t lineNumber, char delimiter) :
-    m_LineNumber(lineNumber), m_ColumnMapping(columnMapping)
-    {
-        parseLine(line, delimiter);
-    }
+    CSVRow(const std::vector<std::string>& fields, const CSVHeader* header, size_t lineNumber):
+    m_Fields(fields), m_Header(header), m_LineNumber(lineNumber)
+    { }
 
-    size_t size() const noexcept {
+    [[nodiscard]] size_t size() const noexcept {
         return m_Fields.size();
     }
 
-    const std::string& operator[](size_t col) const noexcept{
+    [[nodiscard]]const std::string& operator[](size_t col) const noexcept{
         return m_Fields[col];
     }
 
@@ -427,57 +672,22 @@ public:
 
     template<typename T>
     T get(const std::string& columnName) const {
-        auto it = m_ColumnMapping.find(columnName);
-        if(it == m_ColumnMapping.end()){
-            throw error::ColumnNotFoundError(columnName);
-        }
-        size_t index = it->second;
+        size_t index = m_Header->getColumnIndex(columnName);
         return convert<T>(m_Fields[index]);
     }
 
 private:
-    void parseLine(const std::string& line, char delimiter) {
-        std::string field;
-        bool inQuote = false;
-
-        for(size_t i = 0; i < line.length(); ++i){
-            char c = line[i];
-
-            if(c == CSV_DEFAULT_QUOTE){
-                if(inQuote && i + 1 < line.length() && line[i + 1] == CSV_DEFAULT_QUOTE) {
-                    field += CSV_DEFAULT_QUOTE;
-                    ++i;
-                }else{
-                    inQuote = !inQuote;
-                }
-            }
-            else if(c == CSV_DEFAULT_DELIMITER && !inQuote){
-                m_Fields.push_back(std::move(field));
-                field.clear();
-            }
-            else{
-                field += c;
-            }
-        }
-
-        m_Fields.push_back(std::move(field));
-
-        if(inQuote){
-            throw error::UnclosedQuoteError(m_LineNumber);
-        }
-    }
-
+    const CSVHeader* m_Header;
     std::vector<std::string> m_Fields;
-    std::unordered_map<std::string, size_t> m_ColumnMapping;
     size_t m_LineNumber;
 };
 
 class CSVReader{
 public:
     CSVReader() = delete;
-    CSVReader(const char* filePath, char delimiter = CSV_DEFAULT_DELIMITER):
-    m_FileReader(filePath), m_Delimiter(delimiter)
-    { 
+    CSVReader(const char* filePath, const CSVParserConfig& config = CSVParserConfig::standard()) :
+    m_FileReader(filePath), m_Config(config)
+    {
         if(!isCSVFile(filePath)){
             throw error::NotCSVFileError();
         }
@@ -486,7 +696,7 @@ public:
         parseData();
     }
 
-    const CSVRow& getRow(size_t index) const{
+    [[nodiscard]] const CSVRow& getRow(size_t index) const{
         if(index >= m_Rows.size()){
             throw error::RowIndexOutOfRangeError();
         }
@@ -498,30 +708,52 @@ private:
         return std::filesystem::path(filePath).extension() == ".csv";
     }
 
-    void parseHeader() noexcept {
+    void parseHeader() {
         std::string line;
-        m_FileReader.readLine(line);
-
-        CSVRow header = CSVRow(line, m_ColumnMapping, m_FileReader.getCurrentLineNumber(), m_Delimiter);
-        m_NumberOfColumns = header.size();
-
-        for(size_t i = 0; i < m_NumberOfColumns; i++){
-            m_ColumnMapping.emplace(header[i], i);
-        }
-    }
-
-    void parseData() noexcept {
-        std::string line;
+        std::optional<std::vector<std::string>> columnNames;
 
         while(m_FileReader.readLine(line)){
-            m_Rows.push_back(CSVRow(line, m_ColumnMapping, m_FileReader.getCurrentLineNumber(), m_Delimiter));
+            columnNames = m_LineParser.parse(line, m_FileReader.getCurrentLineNumber());
+
+            if(columnNames.has_value()){
+                break;
+            }
         }
+
+        if(!columnNames.has_value()){
+            throw error::MissingHeaderError();
+        }
+        if(columnNames->empty()){
+            throw error::EmptyHeaderError();
+        }
+
+        m_Header = std::make_unique<CSVHeader>(columnNames.value());
     }
 
+        void parseData() noexcept {
+            std::string line;
+            std::optional<std::vector<std::string>> fields;
+
+            while(m_FileReader.readLine(line)){
+                if(fields.has_value()){
+                    fields->clear();
+                }
+                fields = m_LineParser.parse(line, m_FileReader.getCurrentLineNumber());
+
+                if(!fields.has_value()){
+                    continue;
+                }
+                
+                CSVRow row(fields.value(), m_Header.get(), m_Rows.size());
+                m_Rows.push_back(std::move(row));
+            }
+        }
+
+    CSVParserConfig m_Config;
+    std::unique_ptr<CSVHeader> m_Header;
+    CSVLineParser m_LineParser;
     FileReader m_FileReader;
-    char m_Delimiter;
     std::unordered_map<std::string, size_t> m_ColumnMapping;
     std::vector<CSVRow> m_Rows;
-    uint32_t m_NumberOfColumns;
 };
 }//End CSV
